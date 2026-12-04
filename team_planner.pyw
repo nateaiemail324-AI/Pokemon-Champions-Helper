@@ -24,6 +24,7 @@ import tkinter as tk
 import unicodedata
 from tkinter import messagebox, ttk
 
+import battle
 import damage_calc as dc
 import database
 
@@ -38,6 +39,7 @@ WATCH_INTERVAL_MS = 2000  # how often to check the database file for outside edi
 from theme import *  # noqa: E402,F401,F403  (colors)
 
 BATTLE_TABS = ("team", "damage")
+SYNERGY_WEIGHT = 0.25  # lead pair: 1 synergy point = +0.25 on every opposing matchup
 BRING_OPTIONS = ("4  (Doubles)", "3  (Singles)")
 SIDE_CONDITIONS = (("tailwind", "Tailwind"), ("reflect", "Reflect"), ("light_screen", "Light Screen"),
                    ("aurora_veil", "Aurora Veil"), ("helping_hand", "Helping Hand"),
@@ -252,11 +254,13 @@ BOOST_STATS = (("atk", "Atk"), ("def", "Def"), ("spa", "SpA"), ("spd", "SpD"), (
 
 
 def new_battle_state():
-    return {"hp": 100, "status": "", "boosts": {s: 0 for s, _ in BOOST_STATS}}
+    # mega: False = still in its base form (hasn't Mega Evolved yet this battle)
+    return {"hp": 100, "status": "", "boosts": {s: 0 for s, _ in BOOST_STATS}, "mega": True}
 
 
 class Slot(tk.Frame):
-    def __init__(self, master, root, number, get_names, mine, on_change, on_edit, get_items=None):
+    def __init__(self, master, root, number, get_names, mine, on_change, on_edit, get_items=None,
+                 on_mega=None, on_field=None):
         super().__init__(master, bg=SLOT_DEFAULT, padx=10, pady=4, highlightthickness=0)
         self.status = None
         self.on_change = on_change
@@ -282,6 +286,21 @@ class Slot(tk.Frame):
                                   bg="#4a4f5e", fg=TEXT, activebackground="#5a6072", activeforeground=TEXT)
         self.edit_btn.grid(row=0, column=3, sticky="e", padx=(6, 0))
 
+        # Mega Evolve / base form (only shown for Pokemon that can Mega Evolve)
+        self.mega_btn = tk.Button(self, text="Mega", command=lambda: on_mega(self), relief="flat",
+                                  font=("Segoe UI", 9, "bold"), padx=6, pady=5, cursor="hand2", width=7,
+                                  bg=MEGA_ON, fg=TEXT, activebackground=MEGA_ON, activeforeground=TEXT)
+        self.mega_btn.grid(row=0, column=5, sticky="e", padx=(6, 0))
+        self.mega_btn.grid_remove()
+        # On the field right now (for the 2 vs 2 panel)
+        self.on_field = False
+        self.field_btn = tk.Button(self, text="Field", command=lambda: on_field(self), relief="flat",
+                                   font=("Segoe UI", 9, "bold"), padx=6, pady=5, cursor="hand2",
+                                   bg="#4a4f5e", fg=TEXT, activebackground="#5a6072", activeforeground=TEXT)
+        self.field_btn.grid(row=0, column=6, sticky="e", padx=(6, 0))
+
+        self.compact = False
+        self._setline_text = self._hint_text = ""
         self.badge = None
         if mine:
             self.badge = tk.Label(self, text="", width=10, font=("Segoe UI", 10, "bold"),
@@ -292,22 +311,31 @@ class Slot(tk.Frame):
                              fg=TEXT, anchor="w", justify="left")
         # Wrap long "beats / loses to" notes onto a second line instead of cutting them off
         self.hint.bind("<Configure>", lambda e: self.hint.configure(wraplength=max(e.width - 4, 100)))
-        self.hint.grid(row=1, column=1, columnspan=4, sticky="ew", pady=(3, 0))
+        self.hint.grid(row=1, column=1, columnspan=6, sticky="ew", pady=(3, 0))
         self.setline = tk.Label(self, text="", font=("Segoe UI", 8), bg=SLOT_DEFAULT,
                                 fg="#dfe3ea", anchor="w", justify="left")
         self.setline.bind("<Configure>", lambda e: self.setline.configure(wraplength=max(e.width - 4, 100)))
-        self.setline.grid(row=2, column=1, columnspan=4, sticky="ew")
+        self.setline.grid(row=2, column=1, columnspan=6, sticky="ew")
         self.set_hint("")
         self.set_setline("")
         self._paint()
 
     def set_hint(self, text):
         """Matchup notes; the row disappears when there's nothing to say."""
-        self._show_line(self.hint, text)
+        self._hint_text = text
+        self._show_line(self.hint, "" if self.compact else text)
 
     def set_setline(self, text):
         """The set being used (item, ability, nature, moves)."""
-        self._show_line(self.setline, text)
+        self._setline_text = text
+        self._show_line(self.setline, "" if self.compact else text)
+
+    def set_compact(self, on):
+        """Compact: hide the notes and set line (makes room for the On the field panel)."""
+        if on != self.compact:
+            self.compact = on
+            self.set_setline(self._setline_text)
+            self.set_hint(self._hint_text)
 
     @staticmethod
     def _show_line(label, text):
@@ -326,6 +354,21 @@ class Slot(tk.Frame):
 
     def reset_battle(self):
         self.battle = new_battle_state()
+
+    def set_mega(self, can_mega, label=""):
+        """Show the Mega button for Pokemon that can Mega Evolve; label is the form in use."""
+        if not can_mega:
+            self.mega_btn.grid_remove()
+            return
+        on = self.battle.get("mega", True)
+        self.mega_btn.configure(text="Mega" if on else "Base form", bg=MEGA_ON if on else "#4a4f5e",
+                                activebackground=MEGA_ON if on else "#5a6072")
+        self.mega_btn.grid()
+
+    def set_on_field(self, on):
+        self.on_field = on
+        self.field_btn.configure(text="On field" if on else "Field", bg=FIELD_ON if on else "#4a4f5e",
+                                 activebackground=FIELD_ON if on else "#5a6072")
 
     def set_status(self, key, badge_text=""):
         if self.status == key and (self.badge is None or self.badge.cget("text") == badge_text):
@@ -624,6 +667,9 @@ class App(tk.Tk):
         self._mons = ([None] * 6, [None] * 6)
         self._pending = None
         self.sel = (0, 0)
+        self._lead_note = ""
+        self._bring_chance = {}
+        self._syn_cache = {}
 
         self.team_store = TeamStore(os.path.join(DATA_DIR, "teams.json"))
         self._build_toolbar()
@@ -735,6 +781,7 @@ class App(tk.Tk):
         page = tk.Frame(self, bg=BG)
         body = tk.Frame(page, bg=BG, padx=16, pady=2)
         body.pack(fill="both", expand=True)
+        self.team_body = body
         body.columnconfigure(0, weight=1, uniform="col")
         body.columnconfigure(1, weight=1, uniform="col")
 
@@ -754,25 +801,35 @@ class App(tk.Tk):
             banner = tk.Label(panel, text="", font=("Segoe UI", 11, "bold"), bg=PANEL,
                               fg=TEXT if col == 0 else MUTED, anchor="w", justify="left")
             banner.pack(fill="x", pady=(2, 4))
+            banner.bind("<Configure>", lambda e, b=banner: b.configure(wraplength=max(e.width - 4, 200)))
             if col == 0:
                 self.banner = banner
             else:
+                self.opp_banner = banner
                 banner.configure(text="Enter their 6 Pokémon here", font=("Segoe UI", 10))
             for i in range(6):
                 s = Slot(panel, self, i + 1, lambda: self._names, mine, self.schedule,
-                         self.edit_set, get_items=lambda: self.calc.items if self.calc else [])
+                         self.edit_set, get_items=lambda: self.calc.items if self.calc else [],
+                         on_mega=self.toggle_mega, on_field=self.toggle_field)
                 s.pack(fill="x", pady=2)
                 slots.append(s)
         body.rowconfigure(0, weight=1)
 
+        # The Pokemon on the field right now: their matchups and who moves first
+        self.field_panel = tk.Frame(page, bg=PANEL, padx=12, pady=8)
+        self.field_panel_page = page
+        self.on_field = ([], [])  # slot indexes, oldest first
+
         legend = tk.Frame(page, bg=BG, padx=16, pady=6)
+        self.legend = legend
         legend.pack(fill="x")
         for key, meaning in (("bring", "Bring (LEAD / BACK = order)"), ("neutral", "Bench (even matchups)"),
                              ("leave", "Leave (unfavored)")):
             tk.Label(legend, text="  ", bg=STATUS_COLORS[key]).pack(side="left", padx=(0, 4))
             tk.Label(legend, text=meaning, bg=BG, fg=MUTED,
                      font=("Segoe UI", 9)).pack(side="left", padx=(0, 16))
-        tk.Label(legend, text="Type to search · Up/Down to choose · Enter or Tab to pick",
+        tk.Label(legend, text="Field = on the field now (2 vs 2 panel) · Mega = toggle Mega form · "
+                              "Type to search, Enter or Tab to pick",
                  bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="right")
         return page
 
@@ -984,8 +1041,18 @@ class App(tk.Tk):
             return None
         st = self.effective_set(slot, mine)
         b = new_battle_state() if fresh else slot.battle
-        poke = dc.Pokemon(self.calc, species, st["nature"], st["sps"], st["ability"], st["item"],
-                          boosts=b["boosts"], status=b["status"], hp_percent=b["hp"])
+        st["can_mega"] = "-Mega" in species or bool(self.calc.mega_form(species, st["item"]))
+        st["mega_off"] = st["can_mega"] and not b.get("mega", True)
+        ability = st["ability"]
+        if st["mega_off"] and "-Mega" in species:
+            # still in its base form: same set, the base Pokemon's stats, types and ability
+            species = st["base_species"]
+            abilities = self.calc.species.get(species, {}).get("abilities", {})
+            if ability not in abilities.values():
+                ability = abilities.get("0", "")
+        poke = dc.Pokemon(self.calc, species, st["nature"], st["sps"], ability, st["item"],
+                          boosts=b["boosts"], status=b["status"], hp_percent=b["hp"],
+                          mega=not st["mega_off"])
         st["poke"] = poke
         return st
 
@@ -1009,6 +1076,8 @@ class App(tk.Tk):
         th = [self._build_mon(s, False) for s in self.opp_slots]
         self._mons = (my, th)
         self._duels = {}
+        self._syn_cache = {}
+        self._sync_field()
         if self.calc:
             field = self._field()
             for i, a in enumerate(my):
@@ -1022,7 +1091,9 @@ class App(tk.Tk):
             for slot, m in zip(slots, mons):
                 self._set_line(slot, m, mine)
         self._update_field_note()
+        self._update_prediction()
         self._update_preview()
+        self._update_field_panel()
         self._update_damage_page()
         if "builder" in self.pages:
             self.pages["builder"].schedule()
@@ -1030,6 +1101,7 @@ class App(tk.Tk):
     def _set_line(self, slot, m, mine):
         if slot.item is not None:
             slot.item.set_placeholder(("item: " + m["base_item"]) if m and m["base_item"] else "item")
+        slot.set_mega(bool(m and m["can_mega"]))
         if not slot.name():
             slot.set_setline("")
             return
@@ -1047,6 +1119,8 @@ class App(tk.Tk):
         state += boosts
         who = m["poke"].name
         lead = ("" if who == slot.name() else who + " · ")
+        if m["mega_off"]:
+            lead = who + " (base form, not Mega Evolved yet) · "
         item = m["item"] or "no item"
         if mine:
             text = "%s%s · %s · %s · %s" % (lead, item, m["poke"].ability, m["nature"], " / ".join(m["moves"]))
@@ -1173,11 +1247,82 @@ class App(tk.Tk):
             text = "Lead:  %s  +  %s" % (names[0], names[1]) if len(names) > 1 else "Lead:  " + names[0]
             if len(names) > 2:
                 text += "      Back:  " + ",  ".join(names[2:])
+            if self._lead_note:
+                text += "\nTogether: " + self._lead_note
         else:
             text = "Lead:  " + names[0]
             if len(names) > 1:
                 text += "      then  " + ",  ".join(names[1:])
         self.banner.configure(text=text, fg=STATUS_COLORS["bring"])
+
+    def _synergy(self, a, b):
+        """Lead-pair synergy of my slots a and b: (points, reasons)."""
+        my = self._mons[0]
+        if not self.calc or my[a] is None or my[b] is None:
+            return 0.0, []
+        key = (a, b, id(my[a]), id(my[b]))
+        hit = self._syn_cache.get(key)
+        if hit is None:
+            hit = battle.pair_synergy(self.calc, my[a]["poke"], my[a]["moves"], my[b]["poke"], my[b]["moves"])
+            self._syn_cache[key] = hit
+        return hit
+
+    def _opp_weight(self, j):
+        """How much their slot j matters when picking leads: how likely they bring it (1 ... 2.9)."""
+        p = self._bring_chance.get(j)
+        if p is not None:
+            return 1.0 + 2.0 * p
+        return self.db.threat_weight(self.species(self.opp_slots[j].name()), self.fmt()) if self.db else 1.0
+
+    def _update_prediction(self):
+        """Given their 6, which ones they'll most likely bring (usage x how well it does vs my team)."""
+        self._bring_chance = {}
+        entered = [j for j, s in enumerate(self.opp_slots) if s.name()]
+        if not entered:
+            self.opp_banner.configure(text="Enter their 6 Pokémon here", font=("Segoe UI", 10), fg=MUTED)
+            for s in self.opp_slots:
+                s.set_hint("")
+            return
+        n = self._bring_count()
+        mine = [i for i, s in enumerate(self.my_slots) if s.name()]
+        entries, seen = [], set()
+        for j in entered:
+            slot = self.opp_slots[j]
+            b = slot.battle
+            if slot.on_field or b["hp"] < 100 or b["status"] or any(b["boosts"].values()):
+                seen.add(j)  # they've already shown it this battle
+            scores = [v for v in (self._score(i, j) for i in mine) if v is not None]
+            avg = sum(scores) / len(scores) if scores else None
+            w = self.db.threat_weight(self.species(slot.name()), self.fmt()) if self.db else 1.0
+            entries.append((j, w, avg))
+        avg_of = {j: a for j, _, a in entries}
+        ranked = battle.predict_bring(entries, n)
+        # Pokemon they've already shown come first
+        ranked.sort(key=lambda r: (r[0] not in seen, r[2]))
+        picks = [j for j, _, _ in ranked[:n]]
+        for rank, (j, p, _) in enumerate(ranked):
+            p = 1.0 if j in seen else p
+            self._bring_chance[j] = p
+            slot = self.opp_slots[j]
+            bits = []
+            if j in seen:
+                bits.append("brought (seen this battle)")
+            elif j in picks:
+                bits.append("★ likely brought  (#%d, ~%d%%)" % (rank + 1, round(p * 100)))
+            else:
+                bits.append("probably left home  (~%d%%)" % round(p * 100))
+            if self.db is not None:
+                u = self.db.usage(self.species(slot.name()), self.fmt())
+                if u:
+                    bits.append("%.1f%% usage" % u)
+            if avg_of[j] is not None:
+                bits.append("your team averages %+.1f vs it" % avg_of[j])
+            slot.set_hint("  ·  ".join(bits))
+        if len(entered) <= n:
+            text = "They bring all %d entered" % len(entered) if len(entered) == n else "Enter their 6 Pokémon here"
+        else:
+            text = "Likely brings:  " + ",  ".join(self.opp_slots[j].name() for j in picks)
+        self.opp_banner.configure(text=text, font=("Segoe UI", 11, "bold"), fg=TEXT)
 
     def _battle_order(self, picks, opps):
         """Put the chosen Pokemon (slot indexes) in team-preview order.
@@ -1189,10 +1334,11 @@ class App(tk.Tk):
         The other two go in the back, stronger one first.
         Singles (bring 3): the lead is the pick with the best usage-weighted
         matchups; the rest follow in pick order."""
+        self._lead_note = ""
         if len(picks) <= 1:
             return list(picks)
-        weights = {j: (self.db.threat_weight(self.species(self.opp_slots[j].name()), self.fmt())
-                       if self.db else 1.0) for j in opps}
+        weights = {j: self._opp_weight(j) for j in opps}
+        total_w = sum(weights.values()) or 1.0
 
         def sc(i, j):
             v = self._score(i, j)
@@ -1210,16 +1356,131 @@ class App(tk.Tk):
                     for j, w in weights.items():
                         p, q = sc(a, j), sc(b, j)
                         val += w * (max(p, q) + 0.25 * min(p, q))
+                    # lead synergy: about +1 point = +0.25 on every matchup
+                    val += SYNERGY_WEIGHT * self._synergy(a, b)[0] * total_w
                     # ties: prefer the pair made of higher-ranked picks
                     key = (round(val, 6), -(x + y))
                     if best_val is None or key > best_val:
                         best, best_val = (a, b), key
             lead = sorted(best, key=lambda m: (-solo(m), picks.index(m)))
             back = [m for m in picks if m not in best]
+            self._lead_note = battle.synergy_text(self._synergy(*best)[1])
             return lead + back
 
         lead = max(picks, key=lambda m: (round(solo(m), 6), -picks.index(m)))
         return [lead] + [m for m in picks if m != lead]
+
+    # -- on the field (2 vs 2) -----------------------------------------------
+    def toggle_field(self, slot):
+        mine = slot in self.my_slots
+        slots = self.my_slots if mine else self.opp_slots
+        lst = self.on_field[0 if mine else 1]
+        i = slots.index(slot)
+        if i in lst:
+            lst.remove(i)
+        elif slot.name():
+            lst.append(i)
+            while len(lst) > (2 if self.doubles() else 1):
+                lst.pop(0)  # the one that was out longest switches out
+        self.schedule()
+
+    def toggle_mega(self, slot):
+        slot.battle["mega"] = not slot.battle.get("mega", True)
+        self.schedule()
+
+    def _sync_field(self):
+        """Drop empty / fainted boxes from the field and keep at most 2 (Doubles) or 1 per side."""
+        limit = 2 if self.doubles() else 1
+        for slots, lst in zip((self.my_slots, self.opp_slots), self.on_field):
+            lst[:] = [i for i in lst if slots[i].name() and slots[i].battle["hp"] > 0][-limit:]
+            for i, slot in enumerate(slots):
+                if slot.on_field != (i in lst):
+                    slot.set_on_field(i in lst)
+
+    def _update_field_panel(self):
+        panel = self.field_panel
+        for w in panel.winfo_children():
+            w.destroy()
+        mine_on, theirs_on = self.on_field
+        compact = bool(mine_on or theirs_on)
+        for slot in self.my_slots + self.opp_slots:
+            slot.set_compact(compact)
+        if not compact:
+            panel.pack_forget()
+            return
+        if not panel.winfo_ismapped():
+            panel.pack(fill="x", padx=16, pady=(0, 6), before=self.team_body)
+        my, th = self._mons
+        field = self._field()
+        lab = dict(bg=PANEL, fg=TEXT)
+
+        row = tk.Frame(panel, bg=PANEL)
+        row.pack(fill="x")
+        tk.Label(row, text="On the field", font=("Segoe UI", 12, "bold"), **lab).pack(side="left", padx=(0, 14))
+        tk.Button(row, text="Clear", command=self.clear_field, **SMALL_BTN).pack(side="right")
+
+        # speed order
+        entries = [(self.my_slots[i].name(), True, my[i]["poke"]) for i in mine_on if my[i]]
+        entries += [(self.opp_slots[j].name(), False, th[j]["poke"]) for j in theirs_on if th[j]]
+        tr = self.trick_room.get()
+        tk.Label(row, text="Speed order%s:" % (" (Trick Room: slowest first)" if tr else ""),
+                 font=("Segoe UI", 9, "bold"), bg=PANEL, fg=MUTED).pack(side="left", padx=(0, 6))
+        order = battle.speed_order(entries, field)
+        for k, (name, mine, spe) in enumerate(order):
+            if k:
+                tie = order[k - 1][2] == spe
+                tk.Label(row, text="=" if tie else "→", font=("Segoe UI", 10, "bold"),
+                         bg=PANEL, fg=MUTED).pack(side="left", padx=4)
+            tk.Label(row, text="%s %s %d" % ("You:" if mine else "Them:", name, spe), font=("Segoe UI", 10, "bold"),
+                     bg=STATUS_COLORS["bring"] if mine else STATUS_COLORS["leave"], fg="#ffffff",
+                     padx=6, pady=2).pack(side="left")
+        if order:
+            tk.Label(row, text="  (priority moves go first)", font=("Segoe UI", 8),
+                     bg=PANEL, fg=MUTED).pack(side="left")
+        if len(mine_on) == 2:
+            note = battle.synergy_text(self._synergy(*mine_on)[1], limit=4)
+            if note:
+                tk.Label(panel, text="Your pair: " + note, font=("Segoe UI", 9), anchor="w", justify="left",
+                         wraplength=1100, **lab).pack(fill="x")
+
+        if not mine_on or not theirs_on:
+            tk.Label(panel, text="Mark %s with the Field button to see the matchups."
+                     % ("your Pokémon" if not mine_on else "theirs"),
+                     font=("Segoe UI", 9), bg=PANEL, fg=MUTED, anchor="w").pack(fill="x", pady=(4, 0))
+            return
+        grid = tk.Frame(panel, bg=PANEL)
+        grid.pack(fill="x", pady=(4, 0))
+        grid.columnconfigure(0, weight=0)
+        for c in range(len(theirs_on)):
+            grid.columnconfigure(c + 1, weight=1, uniform="onf")
+            tk.Label(grid, text="vs " + self.opp_slots[theirs_on[c]].name(), font=("Segoe UI", 9, "bold"),
+                     **lab).grid(row=0, column=c + 1, sticky="ew")
+        for r, i in enumerate(mine_on):
+            tk.Label(grid, text=self.my_slots[i].name(), font=("Segoe UI", 10, "bold"), anchor="e",
+                     **lab).grid(row=r + 1, column=0, sticky="e", padx=(0, 8))
+            for c, j in enumerate(theirs_on):
+                d = self._duels.get((i, j))
+                if d is None:
+                    txt, bg = "no damage calc data", SLOT_DEFAULT
+                else:
+                    mv = d["mine"].move.name if d["mine"] else "-"
+                    tv = d["theirs"].move.name if d["theirs"] else "-"
+                    first = ("you move first" if d["first"] > 0 else "they move first" if d["first"] < 0
+                             else "speed tie")
+                    txt = "You: %s %s (%s)  ·  %s  ·  %+.1f\nThem: %s %s (%s)" % (
+                        mv, _pct(d["mine"]), _ko_short(d["mine"]), first, d["score"],
+                        tv, _pct(d["theirs"]), _ko_short(d["theirs"]))
+                    s = d["score"]
+                    bg = CELL_GOOD if s > 0.25 else CELL_BAD if s < -0.25 else CELL_EVEN
+                cell = tk.Label(grid, text=txt, bg=bg, fg=TEXT, font=("Segoe UI", 9), justify="left",
+                                anchor="w", padx=8, pady=2, cursor="hand2")
+                cell.grid(row=r + 1, column=c + 1, sticky="nsew", padx=2, pady=2)
+                cell.bind("<Button-1>", lambda e, i=i, j=j: (self.show_tab("damage"), self.select(i, j)))
+
+    def clear_field(self):
+        for lst in self.on_field:
+            lst.clear()
+        self.schedule()
 
     # -- damage page ----------------------------------------------------------
     def select(self, i, j):
@@ -1359,6 +1620,8 @@ class App(tk.Tk):
             s.entry.set("")
         for s in self.my_slots:
             s.reset_battle()
+        for lst in self.on_field:
+            lst.clear()
         self.reset_field()
 
     def clear_all(self):
@@ -1368,6 +1631,8 @@ class App(tk.Tk):
             s.entry.set("")
             if s.item is not None:
                 s.item.set("")
+        for lst in self.on_field:
+            lst.clear()
         self.reset_field()
 
     # -- persistence (remembers your team between runs) -------------------

@@ -274,9 +274,9 @@ class Data:
 # ---------------------------------------------------------------------------
 class Pokemon:
     def __init__(self, data, species, nature="Serious", sps=None, ability="", item="",
-                 boosts=None, status="", hp_percent=100.0, ability_on=False):
+                 boosts=None, status="", hp_percent=100.0, ability_on=False, mega=True):
         self.data = data
-        mega = data.mega_form(species, item)
+        mega = data.mega_form(species, item) if mega else None
         if mega:
             species = mega
         self.name = species

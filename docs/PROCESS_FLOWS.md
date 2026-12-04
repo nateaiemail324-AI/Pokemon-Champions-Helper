@@ -62,3 +62,42 @@ flowchart TD
     H -- normal --> I[Fastest first]
     H -- Trick Room --> J[Slowest first]
 ```
+
+## 3. Main tab update
+
+### Which 4 they bring, and my picks
+```mermaid
+flowchart TD
+    A[Their 6 entered] --> B[Damage calc: each of mine vs each of theirs]
+    B --> C[Average score of my team vs each of theirs]
+    U[Usage weight 1x..3x from the database] --> D
+    C --> D["likelihood = usage weight x (2.5 - my average score)"]
+    S[Seen this battle: on field, damaged, statused, boosted] --> E
+    D --> E[Rank: seen first, then likelihood] --> F[Banner: Likely brings top 4 / top 3 in Singles]
+    E --> G[Bring chance per Pokemon becomes its weight in my lead choice]
+```
+
+### Lead pair with synergy
+```mermaid
+flowchart TD
+    A[My best 4 by total score] --> B[Every pair of the 4]
+    B --> C["coverage = sum over theirs of weight x (best of the two + 0.25 x worse)"]
+    B --> D[Synergy points: Fake Out, redirection, Trick Room + slow partner, Tailwind, weather/terrain + abuser, Intimidate, immune to partner's spread move]
+    B --> E[Penalties: spread move hits partner, Trick Room + fast partner, Tailwind + Trick Room, shared weaknesses]
+    C & D & E --> F["pair value = coverage + 0.25 x synergy x total weight"]
+    F --> G[Best pair leads, other two in back] --> H[Banner shows Together: reasons]
+```
+
+### During the battle: on-field panel and Mega toggle
+```mermaid
+flowchart TD
+    A[Click Field on a Pokemon] --> B{Already 2 on that side?<br/>1 in Singles}
+    B -- yes --> C[The one out longest leaves the field] --> D
+    B -- no --> D[Mark it on the field]
+    D --> E[Panel: only the on-field matchups, best move each way, who moves first]
+    D --> F[Speed order with Tailwind, Trick Room, Scarf, paralysis, boosts]
+    D --> G[Your pair's synergy note]
+    E --> H[Click a matchup: open it on Damage Calc]
+    I[Click Mega / Base form] --> J[Rebuild the Pokemon: Mega form or base form with its own ability] --> K[Every matchup, the picks and the panel recalculate]
+    L[New battle] --> M[Clear the field, Mega back on, HP / boosts reset]
+```

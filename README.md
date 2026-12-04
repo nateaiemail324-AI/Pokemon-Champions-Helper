@@ -69,15 +69,40 @@ Tailwind, Trick Room, Choice Scarf, paralysis, priority moves).
 - Under each of your Pokemon: its total and who it beats / loses to, with the
   KO that decides it (e.g. "beats Dragonite (OHKO)").
 
+WHICH 4 THEY'LL BRING
+Under "Opponent", the app guesses which of their 6 they're most likely to bring:
+      likelihood = usage weight (1x unused ... 3x most used)  x  how well it does vs your team
+Likely picks get a star and a rough chance; the banner lists the predicted 4 (3 in Singles).
+Anything you've seen this battle (on the field, damaged, boosted or statused) counts as brought.
+
 HOW IT PICKS THE ORDER
-- Uses the same scores as above. Each opposing Pokemon is weighted by its usage % (1x for unused,
-  up to 3x for the most used), since popular picks are more likely to be brought.
+- Uses the same scores as above. Each opposing Pokemon is weighted by how likely they
+  are to bring it (the guess above: 1x ... about 3x).
 - Doubles: every possible lead pair from your 4 picks is tried. The winner is the
   pair that best covers their team together - for each opposing Pokemon, the better
-  of your two leads' matchups counts, with a small penalty if both leads lose to it.
+  of your two leads' matchups counts, with a small penalty if both leads lose to it -
+  plus a synergy bonus for leads that help each other:
+      Fake Out, Follow Me / Rage Powder, Trick Room with a slow partner, Tailwind,
+      weather or terrain with a partner that uses it (Drought + Chlorophyll, Drizzle +
+      Swift Swim, Electric Surge + Rising Voltage...), Intimidate, Helping Hand,
+      a partner immune to your spread move (Earthquake + Levitate / Flying).
+  and a penalty when they get in each other's way (Earthquake hitting your partner,
+  Trick Room with a fast partner, Tailwind + Trick Room, several shared weaknesses).
+  The "Together:" line under the lead shows why.
   The other two go in the back, the stronger one first.
 - Singles: the lead is the pick with the best usage-weighted matchups; the
   other two follow, strongest first.
+
+DURING THE BATTLE
+- Field: click "Field" on the Pokemon that are out right now (2 per side in Doubles,
+  1 in Singles; clicking a third swaps out the one that's been out longest). The
+  "On the field" panel shows only those matchups (you vs. them, best move each way,
+  who moves first) and the speed order with the current field: Tailwind, Trick Room,
+  Choice Scarf, paralysis, stat boosts. Click a matchup to open it on Damage Calc.
+  While the panel is open the boxes go compact to make room; "Clear" closes it.
+- Mega: Pokemon that can Mega Evolve get a purple "Mega" button. Click it to switch
+  to "Base form" (before it Mega Evolves) and back. Works for both teams.
+  "New battle" resets both.
 
 TEAM BUILDER (the "Team Builder" tab)
 - Save as many teams as you like and switch between them with the Team menu
@@ -135,6 +160,7 @@ NOTES / LIMITS
 - `Team Planner.exe`: the app (Windows, built with PyInstaller)
 - `team_planner.pyw`: main window (tkinter)
 - `builder_tab.py`, `teams.py`, `analysis.py`: team builder, saved teams and Showdown paste, threat / coverage / speed analysis
+- `battle.py`: opponent bring prediction, lead-pair synergy, on-field speed order
 - `data_tab.py`: the Data tab (browse and edit the database)
 - `database.py`: database schema, loading, building and matchup recalculation
 - `damage_calc.py`: Python port of Smogon's damage calc, Champions mechanics
