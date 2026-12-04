@@ -1,8 +1,8 @@
 # Pokemon Champions Team Planner
 
-A Windows desktop app that picks which of your 6 Pokémon to bring (and in what order) against an opponent's team, using a Smogon-style damage calculator (Pokémon Champions mechanics) plus a matchup spreadsheet.
+A Windows desktop app that picks which of your 6 Pokémon to bring (and in what order) against an opponent's team. It uses a Smogon-style damage calculator (Pokémon Champions mechanics) and a SQLite database built from Smogon's monthly usage stats.
 
-**Download:** `Team Planner.exe` — double-click to run, no install needed.
+**Download:** `Team Planner.exe`. Double-click to run, no install needed.
 
 ```
 CHAMPIONS TEAM PLANNER
@@ -10,11 +10,9 @@ CHAMPIONS TEAM PLANNER
 
 OPEN IT
 1. Put "Team Planner.exe" in any folder (Desktop is fine).
-2. (Optional) Put champions_mc_all_matchups.csv in the same folder (or leave it in Downloads).
-   The app finds it automatically and watches it for changes.
-   If it can't find the file, it uses a copy of the CSV built into the app
-   (shown as "Built-in matchup data" under the toolbar).
-3. Double-click "Team Planner.exe". No Python or setup needed.
+2. Double-click "Team Planner.exe". No Python or setup needed.
+   The first time, it creates the folder  Documents\Champions Team Planner
+   with its database (champions.db) in it.
 
 FIRST TIME ONLY: Windows may show "Windows protected your PC".
    Click "More info", then "Run anyway".
@@ -42,9 +40,8 @@ mechanics: level 50, stat points, 16 damage rolls).
   Click "Set" to change nature, stat points (max 32 each, 66 total), ability
   and the 4 moves. Your items and sets are remembered next time.
   By default your moves/spread come from Smogon's set too.
-- OPPONENT: the app assumes Smogon's set for each one (VGC set first in Doubles,
-  Battle Stadium Singles set first in Singles). If a Pokemon has no Smogon set,
-  it builds a sensible one from its stats and best attacking moves.
+- OPPONENT: the app assumes Smogon's most used set for each one (VGC usage in
+  Doubles, Battle Stadium Singles usage in Singles) - see the Data tab.
   The grey "Assumed:" line under each opponent shows exactly what was assumed.
   If you see their real item or a move in battle, click "Set" and change it.
 - FIELD BAR (top): Weather, Terrain, Trick Room, plus Tailwind / Reflect /
@@ -65,16 +62,15 @@ each side needs to KO the other (using KO chances) and who moves first (speed,
 Tailwind, Trick Room, Choice Scarf, paralysis, priority moves).
     score = (hits they need) - (hits you need) +0.5 if you move first / -0.5 if not
     (limited to -2 ... +2)
-- If a Pokemon isn't in the damage calc data, the CSV's Verdict column is used
-  instead: Strongly favored +2 | Favored +1 | Even 0 | Unfavored -1 | Strongly unfavored -2
+- If a Pokemon isn't in the damage calc, the database's precomputed matchup is used.
 - Each of your Pokemon gets the total against the opponent's team.
-- Highest total is picked first. Ties are broken by the CSV's Net_Score,
+- Highest total is picked first. Ties are broken by the damage difference,
   then by more wins, then fewer losses.
 - Under each of your Pokemon: its total and who it beats / loses to, with the
   KO that decides it (e.g. "beats Dragonite (OHKO)").
 
 HOW IT PICKS THE ORDER
-- Uses the same scores as above. Each opposing Pokemon is weighted by its usage % in the CSV (1x for unused,
+- Uses the same scores as above. Each opposing Pokemon is weighted by its usage % (1x for unused,
   up to 3x for the most used), since popular picks are more likely to be brought.
 - Doubles: every possible lead pair from your 4 picks is tried. The winner is the
   pair that best covers their team together - for each opposing Pokemon, the better
@@ -83,11 +79,26 @@ HOW IT PICKS THE ORDER
 - Singles: the lead is the pick with the best usage-weighted matchups; the
   other two follow, strongest first.
 
-LIVE FILE
-- Edit the CSV (or switch files with "Load matchup file...") and save -
-  within ~2 seconds the app reloads it and re-picks your team. No restart needed.
-- The line under the toolbar shows "Live: <file name>" and when it last updated.
-- Excel .xlsx matchup files still work too.
+DATA (the "Data" tab and champions.db)
+All the data lives in one database file, Documents\Champions Team Planner\champions.db
+(it replaces the old matchup CSV). Open the "Data" tab to read and edit it:
+- Pokemon       types, base stats, default ability, usage % in Doubles (VGC) and
+                Singles (Battle Stadium Singles), and "Reg M-D" for the newest additions
+- Sets          the set the damage calc assumes. Rank 1 = Smogon's MOST USED item,
+                ability, nature + stat points and moves from the monthly usage stats
+                (2026-11 ladder, 1500+ rating). Rank 2+ = Smogon's written analysis sets.
+                Pokemon with no Smogon data yet (e.g. the Reg M-D additions) get a
+                set generated from their base stats and best moves.
+- Usage details every item / ability / spread / move / teammate % behind those sets
+- Matchups      every Pokemon vs every Pokemon, recalculated with the damage calc
+- Best matchups each Pokemon's 10 best matchups
+- Info          when and from what the data was built
+Search by name, filter Doubles / Singles, and double-click a row in Pokemon or Sets
+to edit it. Edits apply to the damage calc immediately; click "Recalculate matchups"
+(about 1-2 minutes) to refresh the matchup tables too. "Open data folder" shows the
+file; "Reset to built-in data" undoes all your edits.
+The database is a normal SQLite file, so it can also be opened with the free
+"DB Browser for SQLite" - the app reloads it automatically when it's saved.
 
 NOTES / LIMITS
 - Stats and items of opposing Pokemon are assumptions (Smogon sets), as are the
@@ -95,15 +106,23 @@ NOTES / LIMITS
   entry (Drizzle, Drought, Intimidate...) are not applied automatically - set the
   weather or the -1 Atk boost yourself in the field bar / Damage Calc tab.
 - Critical hits, Protect, redirection and two attacks into one target are not modelled.
-- Running the .py version instead of the .exe: keep damage_calc.py and
-  champions_data.json in the same folder as team_planner.pyw.
+- Running the .py version instead of the .exe: keep damage_calc.py, database.py,
+  data_tab.py, theme.py, champions_data.json and champions.db with team_planner.pyw.
+- Smogon has not published usage stats for Reg M-D yet; the newest Pokemon use
+  generated sets until the data is rebuilt with newer stats (tools/build_db.py).
 ```
 
 ## Files
-- `Team Planner.exe` — the app (Windows, built with PyInstaller)
-- `team_planner.pyw` — app source (tkinter)
-- `damage_calc.py` — Python port of Smogon's damage calc, Champions mechanics
-- `champions_data.json` — Pokémon / move / item data, Smogon sets and learnsets
-- `champions_mc_all_matchups.csv` — matchup sheet
-- `tools/build_data.py` — rebuilds `champions_data.json` from @smogon/calc and @pkmn/dex data files
-- `tools/build.py` — PyInstaller build script
+- `Team Planner.exe`: the app (Windows, built with PyInstaller)
+- `team_planner.pyw`: main window (tkinter)
+- `data_tab.py`: the Data tab (browse and edit the database)
+- `database.py`: database schema, loading, building and matchup recalculation
+- `damage_calc.py`: Python port of Smogon's damage calc, Champions mechanics
+- `champions.db`: the database (Pokémon, base stats, usage, most-used sets, matchups)
+- `champions_data.json`: move / item / type data and learnsets for the damage calc
+- `tools/build_data.py`: rebuilds `champions_data.json` from Smogon's calc source
+- `tools/build_db.py`: rebuilds `champions.db` from Smogon's usage stats
+- `tools/build.py`: PyInstaller build script
+
+## Process flows
+See [docs/PROCESS_FLOWS.md](docs/PROCESS_FLOWS.md).

@@ -143,6 +143,26 @@ def literal_in_call(text, decl):
     return LiteralParser(text, last_obj).value()
 
 
+def exclusion_list(text, decl):
+    """'const X = Object.keys(SV).filter(m => ![...].includes(m))' or 'SV.filter(a => ![...]...)':
+    return the excluded names, or None if decl is a plain literal."""
+    m = re.search(r"\b" + re.escape(decl) + r"\b[^=]*=\s*(Object\.keys\((\w+)\)|(\w+))\.filter\(\w+ => !\[", text)
+    if not m:
+        return None
+    p = LiteralParser(text, m.end() - 1)
+    return set(p.value())
+
+
+def concat_chain(text):
+    """Resolve 'const A = [...]' / 'const B = A.concat([...])' string-list chains."""
+    out = {}
+    for m in re.finditer(r"^const (\w+)(?:: string\[\])? = (?:(\w+)\.concat\()?\[", text, re.M):
+        name, base = m.group(1), m.group(2)
+        vals = LiteralParser(text, m.end() - 1).value()
+        out[name] = (list(out.get(base, [])) if base else []) + [v for v in vals if isinstance(v, str)]
+    return out
+
+
 def extend(target, *sources):
     """jQuery-style deep extend, as used by the calc."""
     for src in sources:
@@ -201,7 +221,11 @@ def build_moves(text):
         if name == "BW":
             layers[name].pop("Faint Attack", None)
     sv = extend(deep(layers["SS"]), literal_after(text, "const SV_PATCH"), literal_after(text, "const ZA_PATCH"))
-    champ_list = literal_after(text, "const CHAMPIONS_LIST")
+    excluded = exclusion_list(text, "const CHAMPIONS_LIST")
+    if excluded is not None:  # newer calc: every SV move except a blacklist
+        champ_list = [n for n in sv if n not in excluded]
+    else:
+        champ_list = literal_after(text, "const CHAMPIONS_LIST")
     champ = extend({n: deep(sv[n]) for n in champ_list if n in sv}, literal_after(text, "const CHAMPIONS_PATCH"))
     if "Freeze-Dry" in champ:
         champ["Freeze-Dry"].pop("secondaries", None)
@@ -256,7 +280,11 @@ def main():
     types = build_types(rd("types"))
     items, megas, berries = build_items(rd("items"))
     abil_text = rd("abilities")
-    abilities = [a for a in literal_after(abil_text, "const CHAMPIONS") if isinstance(a, str)]
+    excluded = exclusion_list(abil_text, "const CHAMPIONS")
+    if excluded is not None:  # newer calc: every SV ability except a blacklist
+        abilities = [a for a in concat_chain(abil_text)["SV"] if a not in excluded]
+    else:
+        abilities = [a for a in literal_after(abil_text, "const CHAMPIONS") if isinstance(a, str)]
     natures = literal_after(rd("natures"), "export const NATURES")
 
     sets_text = open(sets_path, encoding="utf-8").read()

@@ -133,6 +133,7 @@ class Data:
         self._items_by_id = {toid(n): n for n in self.items}
         self._abilities_by_id = {toid(n): n for n in self.abilities}
         self._natures_by_id = {toid(n): n for n in self.natures}
+        self.set_source = None  # optional callable(species, doubles) -> set dict (e.g. the usage database)
 
     # -- name lookups -------------------------------------------------------
     def species_name(self, name):
@@ -195,6 +196,10 @@ class Data:
         Smogon's Champions sets are used when available: VGC sets first in Doubles,
         Battle Stadium Singles sets first in Singles, then OU. Otherwise a sensible
         default is built from base stats and the Pokémon's learnset."""
+        if self.set_source is not None:
+            found = self.set_source(species, doubles)
+            if found:
+                return found
         sets = self.sets.get(species) or {}
         if not sets:
             base = self.species[species].get("baseSpecies")
@@ -610,7 +615,14 @@ def calculate(data, attacker, defender, move, field):
             p.disabled_item, p.item = p.item, ""
     check_seed_boost(a, f)
     check_seed_boost(d, f)
+    for p in (a, d):
+        if p.has_ability("Special Order"):
+            p.boosts["spa"] = min(6, p.boosts["spa"] + 1)
     compute_final_stats(a, d, f, "def", "spd", "spe")
+    for src, tgt in ((a, d), (d, a)):
+        if src.has_ability("Download"):
+            key = "spa" if tgt.stats["spd"] <= tgt.stats["def"] else "atk"
+            src.boosts[key] = min(6, src.boosts[key] + 1)
     if m.named("Meteor Beam", "Electro Shot"):
         a.boosts["spa"] = max(-6, min(6, a.boosts["spa"] + (-1 if a.has_ability("Contrary") else 1)))
     compute_final_stats(a, d, f, "atk", "spa")
@@ -679,7 +691,7 @@ def calculate(data, attacker, defender, move, field):
         return result
     if ((m.has_type("Grass") and d.has_ability("Sap Sipper")) or
             (m.has_type("Fire") and d.has_ability("Flash Fire")) or
-            (m.has_type("Water") and d.has_ability("Dry Skin", "Water Absorb")) or
+            (m.has_type("Water") and d.has_ability("Dry Skin", "Storm Drain", "Water Absorb")) or
             (m.has_type("Electric") and d.has_ability("Lightning Rod", "Motor Drive", "Volt Absorb")) or
             (m.has_type("Ground") and d.has_ability("Levitate", "Eelevate")) or
             (m.flags.get("bullet") and d.has_ability("Bulletproof")) or
@@ -774,13 +786,16 @@ def base_power(data, a, d, m, f, ate, hit=1):
         bp = m.bp * (2 if (is_grounded(d, f) and f.has_terrain("Electric")) else 1)
     elif name == "Fling":
         bp = 0  # depends on the held item; not modelled
-    elif name in ("Eruption", "Water Spout"):
+    elif name in ("Eruption", "Water Spout", "Dragon Energy"):
         bp = max(1, math.floor(150 * a.cur_hp() / a.max_hp()))
     elif name in ("Flail", "Reversal"):
         p = math.floor(48 * a.cur_hp() / a.max_hp())
         bp = 200 if p <= 1 else 150 if p <= 4 else 100 if p <= 9 else 80 if p <= 16 else 40 if p <= 32 else 20
     elif name == "Triple Axel":
         bp = hit * 20
+    elif name == "Crush Grip":
+        bp = 100 * math.floor(d.cur_hp() * 4096 / d.max_hp())
+        bp = math.floor(math.floor((120 * bp + 2048 - 1) / 4096) / 100) or 1
     elif name == "Hard Press":
         bp = 100 * math.floor(d.cur_hp() * 4096 / d.max_hp())
         bp = math.floor(math.floor((100 * bp + 2048 - 1) / 4096) / 100) or 1
@@ -833,12 +848,14 @@ def bp_mods(data, a, d, m, f, bp, ate, turn_order, hit):
             (a.has_ability("Steely Spirit") and m.has_type("Steel")) or
             (a.has_ability("Sharpness") and m.flags.get("slicing"))):
         mods.append(6144)
+    elif a.has_ability("Toxic Boost") and a.has_status("psn", "tox") and m.category == "Physical":
+        mods.append(8192)
 
     aura = m.type + " Aura"
     if a.has_ability(aura) or d.has_ability(aura):
         mods.append(5448)
 
-    if ((a.has_ability("Sheer Force") and (m.secondaries or m.named("Electro Shot"))) or
+    if ((a.has_ability("Sheer Force") and (m.secondaries or m.named("Electro Shot", "Order Up"))) or
             (a.has_ability("Sand Force") and f.has_weather("Sand") and m.has_type("Rock", "Ground", "Steel")) or
             (a.has_ability("Analytic") and (turn_order != "first" or a.ability_on)) or
             (a.has_ability("Tough Claws") and m.flags.get("contact")) or
@@ -879,7 +896,9 @@ def attack_stat(a, d, m, f, is_critical):
         attack = poke_round(attack * 3 / 2)
 
     mods = []
-    if a.has_ability("Solar Power") and f.has_weather("Sun") and m.category == "Special":
+    if a.has_ability("Slow Start") and a.ability_on:
+        mods.append(2048)
+    elif a.has_ability("Solar Power") and f.has_weather("Sun") and m.category == "Special":
         mods.append(6144)
     elif ((a.has_ability("Guts") and a.status and m.category == "Physical") or
           (a.cur_hp() <= a.max_hp() / 3 and
@@ -891,8 +910,11 @@ def attack_stat(a, d, m, f, is_critical):
         mods.append(6144)
     elif a.has_ability("Flash Fire") and a.ability_on and m.has_type("Fire"):
         mods.append(6144)
-    elif a.has_ability("Fire Mane") and m.has_type("Fire"):
+    elif ((a.has_ability("Dragon's Maw") and m.has_type("Dragon")) or
+          (a.has_ability("Fire Mane") and m.has_type("Fire"))):
         mods.append(6144)
+    elif a.has_ability("Transistor") and m.has_type("Electric"):
+        mods.append(5325)
     elif ((a.has_ability("Water Bubble") and m.has_type("Water")) or
           (a.has_ability("Huge Power", "Pure Power") and m.category == "Physical")):
         mods.append(8192)
@@ -907,6 +929,9 @@ def attack_stat(a, d, m, f, is_critical):
         mods.append(2048)
     if a.has_item("Light Ball") and "Pikachu" in a.name:
         mods.append(8192)
+    elif ((a.has_item("Choice Band") and m.category == "Physical") or
+          (a.has_item("Choice Specs") and m.category == "Special")):
+        mods.append(6144)
     return OF16(max(1, poke_round(attack * chain_mods(mods, 410, 131072) / 4096)))
 
 
@@ -932,6 +957,8 @@ def defense_stat(a, d, m, f, is_critical):
         mods.append(6144)
     elif d.has_ability("Fur Coat") and hits_physical:
         mods.append(8192)
+    if not hits_physical and d.has_item("Assault Vest"):
+        mods.append(6144)
     return OF16(max(1, poke_round(defense * chain_mods(mods, 410, 131072) / 4096)))
 
 
@@ -1006,6 +1033,42 @@ def best_attack(data, attacker, defender, moves, field):
         return None, results
     best = max(damaging, key=lambda r: (sum(r.rolls()), r.move.priority))
     return best, results
+
+
+def hits_to_ko(result):
+    """Roughly how many attacks it takes to KO (a 50% OHKO counts as about 1.5)."""
+    if result is None:
+        return 10.0
+    n, chance = result.ko_chance()
+    if n:
+        return n + (1.0 - chance) * 0.9
+    lo, hi = result.range()
+    hp = max(1, result.defender.cur_hp())
+    avg = (lo + hi) / 2.0
+    return min(8.0, hp / avg + 0.5) if avg > 0 else 10.0
+
+
+def duel(data, me, my_moves, opp, opp_moves, field):
+    """One-on-one exchange between `me` and `opp` (field seen from my side).
+
+    score = (hits they need to KO me) - (hits I need to KO them), +0.5 if I move first,
+    -0.5 if they do, limited to -2 ... +2.  Positive = good for me."""
+    mine_best, mine_all = best_attack(data, me, opp, my_moves, field)
+    their_best, their_all = best_attack(data, opp, me, opp_moves, field.swapped())
+    spe_me = final_speed(me, field, field.attacker_side)
+    spe_opp = final_speed(opp, field, field.defender_side)
+    prio_me = mine_best.move.priority if mine_best else 0
+    prio_opp = their_best.move.priority if their_best else 0
+    if prio_me != prio_opp:
+        first = 1 if prio_me > prio_opp else -1
+    elif spe_me == spe_opp:
+        first = 0
+    else:
+        first = 1 if (spe_me > spe_opp) != field.trick_room else -1
+    t_me, t_opp = hits_to_ko(mine_best), hits_to_ko(their_best)
+    score = max(-2.0, min(2.0, t_opp - t_me + 0.5 * first))
+    return {"mine": mine_best, "mine_all": mine_all, "theirs": their_best, "theirs_all": their_all,
+            "spe_me": spe_me, "spe_opp": spe_opp, "first": first, "score": score}
 
 
 def bundled_path(filename):

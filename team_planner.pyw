@@ -3,69 +3,41 @@ Champions Team Planner
 ----------------------
 A desktop app for planning which of your 6 Pokemon to bring against an
 opponent's team. Picks and lead order come from a Smogon-style damage
-calculator (Champions mechanics) with Smogon's most common sets assumed for
-the opponent, plus the matchup sheet (champions_mc_all_matchups.csv) as a
-fallback and tiebreaker.
+calculator (Champions mechanics). Opponents are assumed to use Smogon's most
+used sets (from the monthly usage stats), stored in the champions.db database
+together with base stats, usage % and precomputed matchups.
 
 Run:   double-click team_planner.pyw (or: python team_planner.pyw)
-       damage_calc.py and champions_data.json must be in the same folder.
-Needs: Python 3.9+ from python.org. The openpyxl package is installed
-       automatically the first time the app opens.
+       damage_calc.py, database.py, champions_data.json and champions.db must be
+       in the same folder.
+Needs: Python 3.9+ from python.org (no extra packages).
 """
 
-import csv
 import json
-import time
 import os
 import re
+import shutil
 import sys
+import threading
+import time
 import tkinter as tk
 import unicodedata
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
 import damage_calc as dc
-
-try:
-    import openpyxl
-except ImportError:
-    # First run: install openpyxl automatically, then try again
-    import subprocess
-    try:
-        exe = sys.executable
-        if exe.lower().endswith("pythonw.exe"):
-            exe = exe[:-len("pythonw.exe")] + "python.exe"
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        pip = [exe, "-m", "pip", "install", "--quiet", "openpyxl"]
-        if subprocess.run(pip[:4] + ["--user"] + pip[4:], creationflags=flags).returncode:
-            subprocess.run(pip, check=True, creationflags=flags)
-        import importlib, site
-        importlib.invalidate_caches()
-        user_site = site.getusersitepackages()
-        if user_site not in sys.path:
-            sys.path.append(user_site)
-        import openpyxl
-    except Exception:
-        openpyxl = None
+import database
 
 APP_TITLE = "Champions Team Planner"
-DEFAULT_FILENAMES = ("champions_mc_all_matchups.csv", "champions_mc_matchups.xlsx")
-BUILTIN_DATA = "champions_mc_all_matchups.csv"  # copy packed inside the .exe as a fallback
-CALC_DATA = "champions_data.json"  # Pokemon/move/item data + Smogon sets for the damage calc
+CALC_DATA = "champions_data.json"  # Pokemon/move/item data for the damage calc
+DB_FILE = "champions.db"           # the editable database (copied to DATA_DIR on first run)
+DATA_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Champions Team Planner")
 STATE_FILE = os.path.join(os.path.expanduser("~"), ".champions_team_planner.json")
 MAX_SUGGESTIONS = 8
-WATCH_INTERVAL_MS = 2000  # how often to check the spreadsheet for changes
+WATCH_INTERVAL_MS = 2000  # how often to check the database file for outside edits
 
-# Colors
-BG = "#1e1f24"
-PANEL = "#2a2c33"
-TEXT = "#f2f2f2"
-MUTED = "#9aa0aa"
-SLOT_DEFAULT = "#34363e"
-STATUS_COLORS = {
-    "bring": "#2e9e4f",    # green
-    "neutral": "#e08a1e",  # orange
-    "leave": "#c93838",    # red
-}
+from theme import *  # noqa: E402,F401,F403  (colors)
+
+BATTLE_TABS = ("team", "damage")
 BRING_OPTIONS = ("4  (Doubles)", "3  (Singles)")
 SIDE_CONDITIONS = (("tailwind", "Tailwind"), ("reflect", "Reflect"), ("light_screen", "Light Screen"),
                    ("aurora_veil", "Aurora Veil"), ("helping_hand", "Helping Hand"),
@@ -83,269 +55,6 @@ def normalize(text):
     text = unicodedata.normalize("NFKD", str(text))
     text = "".join(c for c in text if not unicodedata.combining(c))
     return re.sub(r"[^a-z0-9]+", "", text.lower())
-
-
-POSITIVE_WORDS = ("win", "favor", "good", "strong", "advantage", "bring", "yes", "counter")
-NEGATIVE_WORDS = ("lose", "loss", "unfavor", "bad", "weak", "disadvantage", "leave", "no", "countered")
-NEUTRAL_WORDS = ("even", "neutral", "draw", "tie", "mixed", "ok", "-")
-
-
-def value_to_score(value):
-    """Turn a spreadsheet cell into a number: >0 good for me, <0 bad, 0 even.
-    Returns None when the cell doesn't look like a matchup result."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return 1.0 if value else -1.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    s = str(value).strip().lower()
-    if not s:
-        return None
-    # Percentages like "65%" -> centered on 50
-    m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", s)
-    if m:
-        return float(m.group(1)) - 50.0
-    try:
-        return float(s)
-    except ValueError:
-        pass
-    if s in ("w", "+", "++", "+1"):
-        return 1.0
-    if s in ("l", "--", "-1"):
-        return -1.0
-    if s in ("=", "e", "n", "0", "-"):
-        return 0.0
-    # "Strongly favored" / "very unfavored" count double
-    strength = 2.0 if re.search(r"\b(strongly|very|hard|heavily)\b", s) else 1.0
-    # Check negative words first ("unfavored" contains "favor")
-    if any(w in s for w in NEGATIVE_WORDS):
-        return -strength
-    if any(w in s for w in POSITIVE_WORDS):
-        return strength
-    if any(w in s for w in NEUTRAL_WORDS):
-        return 0.0
-    return None
-
-
-def _csv_cell(text):
-    text = text.strip()
-    if not text:
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        return text
-
-
-def looks_like_name(value):
-    if not isinstance(value, str):
-        return False
-    s = value.strip()
-    if not (2 <= len(s) <= 30):
-        return False
-    if not re.search(r"[A-Za-z]", s):
-        return False
-    return value_to_score(s) is None
-
-
-# ---------------------------------------------------------------------------
-# Spreadsheet loading
-# ---------------------------------------------------------------------------
-class MatchupData:
-    """Reads the workbook and builds (a) a list of Pokemon names for the search
-    box and (b) a lookup of matchup scores between Pokemon.
-
-    Two layouts are understood:
-      * Grid: Pokemon down column A, Pokemon across row 1, result in each cell.
-      * List: each row has two Pokemon names plus a result cell.
-    """
-
-    def __init__(self):
-        self.names = []                 # display names, sorted
-        self.matchups = {}              # (norm_a, norm_b) -> score (from a's view)
-        self.tiebreak = {}              # (norm_a, norm_b) -> finer-grained score, if the file has one
-        self.usage = {}                 # norm name -> usage % (how often it's brought), if known
-        self.path = None
-
-    @staticmethod
-    def _read_tables(path):
-        """Yield each table in the file as a list of rows."""
-        if path.lower().endswith((".csv", ".txt")):
-            with open(path, encoding="utf-8-sig", newline="") as f:
-                sample = f.read(4096)
-                f.seek(0)
-                try:
-                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
-                except csv.Error:
-                    dialect = csv.excel
-                yield [[_csv_cell(c) for c in r] for r in csv.reader(f, dialect)]
-            return
-        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-        try:
-            for ws in wb.worksheets:
-                yield [list(r) for r in ws.iter_rows(values_only=True)]
-        finally:
-            wb.close()
-
-    @staticmethod
-    def _find_col(header, *keywords):
-        for j, h in enumerate(header):
-            h = str(h or "").lower()
-            if any(k in h for k in keywords):
-                return j
-        return None
-
-    def _parse_named_columns(self, header, body, names, matchups, tiebreak, usage):
-        """Matchup list with labelled columns, e.g.
-        Attacker, Defender_Meta_Threat, ..., Net_Score, Verdict"""
-        a_col = self._find_col(header, "attacker", "my pokemon", "my pokémon", "user", "pokemon_a", "mine")
-        d_col = self._find_col(header, "defender", "opponent", "threat", "target", "vs", "pokemon_b")
-        if a_col is None or d_col is None or a_col == d_col:
-            return False
-        v_col = self._find_col(header, "verdict", "result", "outcome", "rating")
-        n_col = self._find_col(header, "net_score", "net score", "net", "score", "diff")
-        u_col = self._find_col(header, "usage")
-        if v_col is None and n_col is None:
-            return False
-        found = 0
-        for r in body:
-            if max(a_col, d_col) >= len(r):
-                continue
-            a, d = r[a_col], r[d_col]
-            if not (isinstance(a, str) and a.strip() and isinstance(d, str) and d.strip()):
-                continue
-            main = value_to_score(r[v_col]) if v_col is not None and v_col < len(r) else None
-            fine = value_to_score(r[n_col]) if n_col is not None and n_col < len(r) else None
-            if main is None:
-                main = fine
-            if main is None:
-                continue
-            key = (normalize(a), normalize(d))
-            matchups[key] = main
-            if fine is not None:
-                tiebreak[key] = fine
-            names.setdefault(key[0], a.strip())
-            names.setdefault(key[1], d.strip())
-            if u_col is not None and u_col < len(r) and isinstance(r[u_col], float):
-                usage[key[1]] = r[u_col]
-            found += 1
-        return found > 0
-
-    def load(self, path):
-        names = {}
-        matchups = {}
-        tiebreak = {}
-        usage = {}
-        tables = list(self._read_tables(path))
-
-        for rows in tables:
-            rows = [r for r in rows if any(c not in (None, "") for c in r)]
-            if not rows:
-                continue
-
-            # Labelled matchup list (e.g. the champions_mc_all_matchups.csv layout)
-            if self._parse_named_columns(rows[0], rows[1:], names, matchups, tiebreak, usage):
-                continue
-
-            # Find the header row: the first row in the top few with several name-like cells
-            header_idx = 0
-            for i, r in enumerate(rows[:5]):
-                if sum(looks_like_name(c) for c in r[1:]) >= 2:
-                    header_idx = i
-                    break
-            header = rows[header_idx]
-            body = rows[header_idx + 1:]
-
-            # Which column holds row names? The first column with mostly name-like values.
-            name_col = 0
-            for c in range(min(3, max(len(r) for r in body) if body else 0)):
-                col_vals = [r[c] for r in body if c < len(r) and r[c] not in (None, "")]
-                if col_vals and sum(looks_like_name(v) for v in col_vals) >= 0.6 * len(col_vals):
-                    name_col = c
-                    break
-
-            row_names = [r[name_col] if name_col < len(r) else None for r in body]
-            # A grid column is headed by a name and filled with results (not more names)
-            col_names = {}
-            for j, h in enumerate(header):
-                if j == name_col or not looks_like_name(h):
-                    continue
-                vals = [r[j] for r in body if j < len(r) and r[j] not in (None, "")]
-                if vals and sum(value_to_score(v) is not None for v in vals) >= 0.6 * len(vals):
-                    col_names[j] = h
-
-            for n in row_names:
-                if looks_like_name(n):
-                    names.setdefault(normalize(n), n.strip())
-
-            grid_cells = 0
-            if len(col_names) >= 2:
-                for r, rn in zip(body, row_names):
-                    if not looks_like_name(rn):
-                        continue
-                    for j, cn in col_names.items():
-                        if j < len(r):
-                            score = value_to_score(r[j])
-                            if score is not None:
-                                matchups[(normalize(rn), normalize(cn))] = score
-                                grid_cells += 1
-
-            if grid_cells:
-                for cn in col_names.values():
-                    names.setdefault(normalize(cn), cn.strip())
-                continue
-
-            # List layout: name, name, ..., result
-            for r in body:
-                cell_names = [c for c in r if looks_like_name(c)]
-                scores = [value_to_score(c) for c in r if not looks_like_name(c)]
-                scores = [s for s in scores if s is not None]
-                if len(cell_names) >= 2 and scores:
-                    a, b = cell_names[0], cell_names[1]
-                    matchups[(normalize(a), normalize(b))] = scores[0]
-                    names.setdefault(normalize(a), a.strip())
-                    names.setdefault(normalize(b), b.strip())
-
-        # If we found very few names, fall back to every short text cell
-        if len(names) < 6:
-            for rows in tables:
-                for r in rows:
-                    for c in r:
-                        if looks_like_name(c):
-                            names.setdefault(normalize(c), c.strip())
-
-        self.names = sorted(names.values(), key=lambda s: s.lower())
-        self.matchups = matchups
-        self.tiebreak = tiebreak
-        self.usage = usage
-        self.path = path
-
-    def threat_weight(self, name):
-        """How likely the opponent is to actually bring this Pokemon:
-        1x for unused ones up to 3x for the most-used, based on usage %."""
-        if not self.usage:
-            return 1.0
-        top = max(self.usage.values()) or 1.0
-        return 1.0 + 2.0 * self.usage.get(normalize(name), 0.0) / top
-
-    def fine_score(self, mine, theirs):
-        """Finer-grained score (e.g. Net_Score) used only to break ties."""
-        a, b = normalize(mine), normalize(theirs)
-        if (a, b) in self.tiebreak:
-            return self.tiebreak[(a, b)]
-        if (b, a) in self.tiebreak:
-            return -self.tiebreak[(b, a)]
-        return None
-
-    def score(self, mine, theirs):
-        """Score of my Pokemon vs their Pokemon (positive = good for me)."""
-        a, b = normalize(mine), normalize(theirs)
-        if (a, b) in self.matchups:
-            return self.matchups[(a, b)]
-        if (b, a) in self.matchups:
-            return -self.matchups[(b, a)]
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -903,12 +612,12 @@ class App(tk.Tk):
         height = min(900, self.winfo_screenheight() - 80)
         self.geometry(f"1280x{height}")
         self.minsize(1100, 640)
-        self.data = MatchupData()
         self.calc = None
+        self.db = None
         self.calc_error = ""
         try:
             self.calc = dc.Data(dc.bundled_path(CALC_DATA))
-        except Exception as e:  # the app still works from the matchup sheet alone
+        except Exception as e:
             self.calc_error = str(e)
         self._names = []
         self._duels = {}
@@ -921,7 +630,6 @@ class App(tk.Tk):
         self._build_tabs()
         self._load_state()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._watch_path = None
         self._watch_stamp = None
         self.after(50, self._initial_load)
         self.after(WATCH_INTERVAL_MS, self._watch_file)
@@ -936,12 +644,11 @@ class App(tk.Tk):
         bar.pack(fill="x")
         btn = self.BTN
         self.tab_buttons = {}
-        for key, text in (("team", "Team Preview"), ("damage", "Damage Calc")):
+        for key, text in (("team", "Team Preview"), ("damage", "Damage Calc"), ("data", "Data")):
             b = tk.Button(bar, text=text, command=lambda k=key: self.show_tab(k), **btn)
             b.pack(side="left", padx=(0, 4))
             self.tab_buttons[key] = b
         tk.Frame(bar, bg=BG, width=20).pack(side="left")
-        tk.Button(bar, text="Load matchup file…", command=self.choose_file, **btn).pack(side="left")
         tk.Button(bar, text="New battle", command=self.clear_opponent, **btn).pack(side="left", padx=8)
         tk.Button(bar, text="Clear all", command=self.clear_all, **btn).pack(side="left")
         tk.Label(bar, text="Bring:", bg=BG, fg=TEXT, font=("Segoe UI", 10, "bold")).pack(side="left", padx=(24, 6))
@@ -952,7 +659,7 @@ class App(tk.Tk):
                        cursor="hand2")
         menu["menu"].configure(font=("Segoe UI", 10))
         menu.pack(side="left")
-        self.file_label = tk.Label(self, text="Loading matchup data…", bg=BG, fg=MUTED,
+        self.file_label = tk.Label(self, text="Loading data…", bg=BG, fg=MUTED,
                                    font=("Segoe UI", 9), anchor="w", padx=16)
         self.file_label.pack(fill="x", pady=(0, 4))
 
@@ -960,6 +667,7 @@ class App(tk.Tk):
         """Weather, terrain and side conditions - change them as the battle goes on."""
         bar = tk.Frame(self, bg=PANEL, padx=12, pady=6)
         bar.pack(fill="x", padx=16, pady=(0, 6))
+        self.field_bar = bar
         lab = dict(bg=PANEL, fg=TEXT, font=("Segoe UI", 9, "bold"))
         om = dict(relief="flat", font=("Segoe UI", 9), bg="#4a4f5e", fg=TEXT, highlightthickness=0,
                   activebackground="#5a6072", activeforeground=TEXT, cursor="hand2")
@@ -1001,12 +709,19 @@ class App(tk.Tk):
         self.pages = {}
         self.pages["team"] = self._build_team_page()
         self.pages["damage"] = self._build_damage_page()
+        self.pages["data"] = DataPage(self, self)
         self.show_tab("team")
 
     def show_tab(self, key):
         for k, page in self.pages.items():
             page.pack_forget()
             self.tab_buttons[k].configure(bg="#3d4250" if k != key else "#4c8bf5")
+        # the battle field bar only matters on the battle tabs
+        if key in BATTLE_TABS:
+            if not self.field_bar.winfo_ismapped():
+                self.field_bar.pack(fill="x", padx=16, pady=(0, 6))
+        else:
+            self.field_bar.pack_forget()
         self.pages[key].pack(fill="both", expand=True)
         self.tab = key
 
@@ -1120,104 +835,105 @@ class App(tk.Tk):
         self.opp_box.grid(row=3, column=0, sticky="ew")
         return page
 
-    # -- spreadsheet ------------------------------------------------------
-    def _candidate_paths(self):
-        here = os.path.dirname(os.path.abspath(sys.argv[0]))
-        home = os.path.expanduser("~")
-        folders = [here, os.path.join(home, "Downloads"), os.path.join(home, "Desktop"),
-                   os.path.join(home, "Documents")]
-        return [os.path.join(d, n) for n in DEFAULT_FILENAMES for d in folders]
-
-    @staticmethod
-    def _builtin_path():
-        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-        p = os.path.join(base, BUILTIN_DATA)
-        return p if os.path.isfile(p) else None
+    # -- database -----------------------------------------------------------
+    @property
+    def db_path(self):
+        return os.path.join(DATA_DIR, DB_FILE)
 
     def _initial_load(self):
-        if openpyxl is None:
-            messagebox.showerror(APP_TITLE, "The 'openpyxl' package is missing.\n\n"
-                                 "Open a command prompt and run:\n    pip install openpyxl")
-            return
-        paths = []
-        if len(sys.argv) > 1:
-            paths.append(sys.argv[1])
-        saved = self._saved_path
-        builtin = self._builtin_path()
-        # A file you picked yourself wins; otherwise prefer the all-matchups CSV
-        if saved and os.path.basename(saved).lower() not in [n.lower() for n in DEFAULT_FILENAMES]:
-            paths.append(saved)
-        paths += self._candidate_paths()
-        if saved:
-            paths.append(saved)
-        for p in paths:
-            if p and os.path.isfile(p) and p != builtin:
-                self.load_file(p)
-                return
-        if builtin:
-            self.load_file(builtin)
-            return
-        self.file_label.configure(text="No matchup file found — click “Load matchup file…”")
-        self._refresh_names()
-        self.schedule()
+        """Use the database in Documents/Champions Team Planner (copying the built-in one there
+        the first time, so it's easy to find, back up and edit)."""
+        builtin = dc.bundled_path(DB_FILE)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            if not os.path.isfile(self.db_path) and os.path.isfile(builtin):
+                shutil.copyfile(builtin, self.db_path)
+        except OSError as e:
+            messagebox.showerror(APP_TITLE, "Couldn't create the data folder:\n%s\n\n%s" % (DATA_DIR, e))
+        path = self.db_path if os.path.isfile(self.db_path) else builtin
+        self.load_db(path)
 
-    def choose_file(self):
-        p = filedialog.askopenfilename(
-            title="Choose the matchup spreadsheet",
-            filetypes=[("Matchup files", "*.csv *.xlsx *.xlsm"), ("CSV files", "*.csv"),
-                       ("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")],
-        )
-        if p:
-            self.load_file(p)
+    def reset_db(self):
+        """Replace your database with the one that shipped with the app."""
+        builtin = dc.bundled_path(DB_FILE)
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        shutil.copyfile(builtin, self.db_path)
+        self.load_db(self.db_path)
 
     @staticmethod
     def _stamp(path):
-        """Modified time + size; changes whenever the file is saved."""
         st = os.stat(path)
         return (st.st_mtime, st.st_size)
 
-    def load_file(self, path, quiet=False):
+    def load_db(self, path, quiet=False):
         try:
             stamp = self._stamp(path)
-            self.data.load(path)
+            if self.db is not None and self.db.path == path:
+                self.db.reload()
+            else:
+                if self.db is not None:
+                    self.db.close()
+                self.db = database.Database(path)
+            if self.calc:
+                self.calc = dc.Data(dc.bundled_path(CALC_DATA))  # fresh copy, then the DB's stats/sets on top
+                self.db.apply_to(self.calc)
         except Exception as e:
             if quiet:
-                # Excel may still be writing the file - keep the old data and try again shortly
-                self.file_label.configure(text=f"{os.path.basename(path)} · couldn't read latest save, retrying…")
+                self.file_label.configure(text="champions.db is busy (being edited?) - retrying…")
                 return
-            messagebox.showerror(APP_TITLE, f"Couldn't read the spreadsheet:\n{path}\n\n{e}")
+            messagebox.showerror(APP_TITLE, "Couldn't open the database:\n%s\n\n%s" % (path, e))
             return
-        self._watch_path = path
         self._watch_stamp = stamp
-        stats = f"{len(self.data.names)} Pokémon · {len(self.data.matchups):,} matchups"
-        calc = " · damage calc ready" if self.calc else " · damage calc unavailable"
-        if path == self._builtin_path():
-            self.file_label.configure(
-                text=f"Built-in matchup data · {stats}{calc} · use “Load matchup file…” for a live file")
-        else:
-            self.file_label.configure(
-                text=f"● Live: {os.path.basename(path)} · {stats}{calc} · "
-                     f"updated {time.strftime('%I:%M:%S %p').lstrip('0')}")
+        meta = self.db.meta
+        usage = meta.get("usage_doubles", "?").split(" ")[0]
+        self.file_label.configure(
+            text="Data: %s · %d Pokémon · Smogon usage %s · matchups built %s · updated %s" % (
+                path, len(self.db.pokemon), usage, meta.get("matchups_doubles", "?"),
+                time.strftime("%I:%M:%S %p").lstrip("0")))
         self._refresh_names()
+        self.pages["data"].refresh()
         self.recalc()
 
     def _watch_file(self):
-        """Reload the spreadsheet automatically whenever it is saved."""
+        """Reload the database automatically when another program (e.g. DB Browser) saves it."""
         try:
-            path = self._watch_path
-            if path:
+            if self.db is not None:
                 try:
-                    stamp = self._stamp(path)
+                    stamp = self._stamp(self.db.path)
                 except OSError:
-                    stamp = None  # file briefly missing while Excel saves it
+                    stamp = None
                 if stamp is not None and stamp != self._watch_stamp:
-                    self.load_file(path, quiet=True)
+                    self.load_db(self.db.path, quiet=True)
         finally:
             self.after(WATCH_INTERVAL_MS, self._watch_file)
 
+    def db_changed(self):
+        """Called after an edit inside the app."""
+        try:
+            self._watch_stamp = self._stamp(self.db.path)
+        except OSError:
+            pass
+        self.db.reload()
+        if self.calc:
+            self.calc = dc.Data(dc.bundled_path(CALC_DATA))
+            self.db.apply_to(self.calc)
+        self._refresh_names()
+        self.recalc()
+
+    def fmt(self):
+        return "doubles" if self.doubles() else "singles"
+
+    def species(self, name):
+        """Calc/database species for a typed name."""
+        if not name:
+            return None
+        return (self.calc.species_name(name) if self.calc else None) or (self.db.resolve(name) if self.db else None)
+
     def _refresh_names(self):
         """Search list: every Pokemon in the sheet, plus any the damage calc knows that the sheet doesn't."""
-        names = list(self.data.names)
+        names = list(self.db.names) if self.db else []
         if self.calc:
             covered = {self.calc.species_name(n) for n in names}
             names += [n for n in self.calc.species if n not in covered]
@@ -1270,37 +986,8 @@ class App(tk.Tk):
         return dc.Field(self.doubles(), self.weather.get(), self.terrain.get(), sides[0], sides[1],
                         self.trick_room.get())
 
-    @staticmethod
-    def _turns(result):
-        """Roughly how many attacks it takes to KO (a 50% OHKO counts as about 1.5)."""
-        if result is None:
-            return 10.0
-        n, chance = result.ko_chance()
-        if n:
-            return n + (1.0 - chance) * 0.9
-        lo, hi = result.range()
-        hp = max(1, result.defender.cur_hp())
-        avg = (lo + hi) / 2.0
-        return min(8.0, hp / avg + 0.5) if avg > 0 else 10.0
-
     def _duel(self, me, opp, field):
-        calc = self.calc
-        mine_best, mine_all = dc.best_attack(calc, me["poke"], opp["poke"], me["moves"], field)
-        their_best, their_all = dc.best_attack(calc, opp["poke"], me["poke"], opp["moves"], field.swapped())
-        spe_me = dc.final_speed(me["poke"], field, field.attacker_side)
-        spe_opp = dc.final_speed(opp["poke"], field, field.defender_side)
-        prio_me = mine_best.move.priority if mine_best else 0
-        prio_opp = their_best.move.priority if their_best else 0
-        if prio_me != prio_opp:
-            first = 1 if prio_me > prio_opp else -1
-        elif spe_me == spe_opp:
-            first = 0
-        else:
-            first = 1 if (spe_me > spe_opp) != field.trick_room else -1
-        t_me, t_opp = self._turns(mine_best), self._turns(their_best)
-        score = max(-2.0, min(2.0, t_opp - t_me + 0.5 * first))
-        return {"mine": mine_best, "mine_all": mine_all, "theirs": their_best, "theirs_all": their_all,
-                "spe_me": spe_me, "spe_opp": spe_opp, "first": first, "score": score}
+        return dc.duel(self.calc, me["poke"], me["moves"], opp["poke"], opp["moves"], field)
 
     def schedule(self, *_):
         """Recalculate shortly (so typing a name doesn't recalc on every key)."""
@@ -1381,8 +1068,10 @@ class App(tk.Tk):
         d = self._duels.get((i, j))
         if d is not None:
             return d["score"]
-        a, b = self.my_slots[i].name(), self.opp_slots[j].name()
-        return self.data.score(a, b) if self.data.matchups else None
+        if self.db is None:
+            return None
+        a, b = self.species(self.my_slots[i].name()), self.species(self.opp_slots[j].name())
+        return self.db.score(a, b, self.fmt())
 
     def _live_opponents(self):
         """Their Pokemon that are entered and not fainted."""
@@ -1404,7 +1093,8 @@ class App(tk.Tk):
                     continue
                 known += 1
                 total += s
-                fine += self.data.fine_score(name, self.opp_slots[j].name()) or 0.0
+                if self.db is not None:
+                    fine += self.db.net(self.species(name), self.species(self.opp_slots[j].name()), self.fmt())
                 label = self.opp_slots[j].name()
                 d = self._duels.get((i, j))
                 if d and s > 0.25:
@@ -1491,7 +1181,8 @@ class App(tk.Tk):
         matchups; the rest follow in pick order."""
         if len(picks) <= 1:
             return list(picks)
-        weights = {j: self.data.threat_weight(self.opp_slots[j].name()) for j in opps}
+        weights = {j: (self.db.threat_weight(self.species(self.opp_slots[j].name()), self.fmt())
+                       if self.db else 1.0) for j in opps}
 
         def sc(i, j):
             v = self._score(i, j)
@@ -1600,10 +1291,10 @@ class App(tk.Tk):
         verdict = ("Favored" if d["score"] > 0.25 else "Unfavored" if d["score"] < -0.25 else "Even")
         t.insert("end", "Verdict: %s (%+.1f)" % (verdict, d["score"]),
                  "good" if d["score"] > 0.25 else "bad" if d["score"] < -0.25 else "")
-        sheet = self.data.score(mine.name(), theirs.name()) if self.data.matchups else None
-        if sheet is not None:
-            t.insert("end", "   ·   sheet says %s" % ("favored" if sheet > 0 else "unfavored" if sheet < 0
-                                                      else "even"), "muted")
+        if self.db is not None:
+            u = self.db.usage(b["poke"].name, self.fmt()) or self.db.usage(self.species(theirs.name()), self.fmt())
+            if u:
+                t.insert("end", "   ·   their usage %.1f%%" % u, "muted")
         t.insert("end", "\n")
         for title, results, tag in (("Your moves", d["mine_all"], "good"),
                                     ("Their moves (assumed)", d["theirs_all"], "bad")):
@@ -1671,13 +1362,11 @@ class App(tk.Tk):
 
     # -- persistence (remembers your team between runs) -------------------
     def _load_state(self):
-        self._saved_path = None
         try:
             with open(STATE_FILE, encoding="utf-8") as f:
                 state = json.load(f)
         except (OSError, ValueError):
             return
-        self._saved_path = state.get("spreadsheet")
         if state.get("bring") in BRING_OPTIONS:
             self.bring_var.set(state["bring"])
         for slot, item in zip(self.my_slots, state.get("my_team", [])):
@@ -1688,7 +1377,6 @@ class App(tk.Tk):
 
     def _on_close(self):
         state = {
-            "spreadsheet": self.data.path,
             "bring": self.bring_var.get(),
             "my_team": [{"name": s.name(), "item": s.item_text(), "set": s.custom} for s in self.my_slots],
         }
@@ -1697,8 +1385,12 @@ class App(tk.Tk):
                 json.dump(state, f, indent=2)
         except OSError:
             pass
+        if self.db is not None:
+            self.db.close()
         self.destroy()
 
+
+from data_tab import DataPage  # noqa: E402  (needs the classes above)
 
 if __name__ == "__main__":
     App().mainloop()
