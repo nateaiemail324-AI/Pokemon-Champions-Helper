@@ -79,6 +79,25 @@ HOW IT PICKS THE ORDER
 - Singles: the lead is the pick with the best usage-weighted matchups; the
   other two follow, strongest first.
 
+TEAM BUILDER (the "Team Builder" tab)
+- Save as many teams as you like and switch between them with the Team menu
+  (New, Save, Rename, Duplicate, Delete). Each team keeps every Pokemon's full set:
+  item, ability, nature, stat points and moves. Teams are saved in
+  Documents\Champions Team Planner\teams.json and the current one reopens next time.
+- "Import paste" reads a team copied from Pokemon Showdown's teambuilder;
+  "Export paste" writes yours in the same format (and copies it to the clipboard).
+  Stat points are written on the EVs line, as Showdown does for Champions. A paste
+  with real EVs (up to 252) is converted to stat points (about 8 EVs = 1 point).
+- Threats: the 50 most used Pokemon in the format, ranked by
+      threat = usage %  x  how badly your worst matchup against it goes
+  with how many of your Pokemon it beats, its best move, and your best answer.
+- Coverage & weaknesses: how much each attacking type hurts each of your Pokemon
+  (abilities like Levitate / Flash Fire included), how many are weak or resist,
+  and the best your own moves do against each type.
+- Speed tiers: your Pokemon among the 40 most used ones (their most common
+  spread), with Choice Scarf, Tailwind and paralysis speeds. Switch to
+  "Trick Room order" to see who moves first under Trick Room.
+
 DATA (the "Data" tab and champions.db)
 All the data lives in one database file, Documents\Champions Team Planner\champions.db
 (it replaces the old matchup CSV). Open the "Data" tab to read and edit it:
@@ -115,6 +134,7 @@ NOTES / LIMITS
 ## Files
 - `Team Planner.exe`: the app (Windows, built with PyInstaller)
 - `team_planner.pyw`: main window (tkinter)
+- `builder_tab.py`, `teams.py`, `analysis.py`: team builder, saved teams and Showdown paste, threat / coverage / speed analysis
 - `data_tab.py`: the Data tab (browse and edit the database)
 - `database.py`: database schema, loading, building and matchup recalculation
 - `damage_calc.py`: Python port of Smogon's damage calc, Champions mechanics

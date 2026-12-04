@@ -34,3 +34,31 @@ flowchart TD
     I[Outside edit, e.g. DB Browser for SQLite] --> J[File watcher sees a new timestamp] --> D
     K[Recalculate matchups button] --> L[Background thread: recompute_matchups] --> D
 ```
+
+## 2. Team builder update
+
+### Saved teams and Showdown paste
+```mermaid
+flowchart TD
+    A[Team menu] -->|switch| B[Save current team to teams.json] --> C[Load chosen team into My Team]
+    A -->|New / Duplicate / Rename / Delete| D[TeamStore updates teams.json]
+    E[Import paste] --> F[Parse each block: species, item, ability, nature, EVs/SPs, moves]
+    F --> G{EVs over 32?}
+    G -- yes --> H[Convert to stat points: EV / 8]
+    G -- no --> I[Use as stat points]
+    H & I --> J[Warnings: unknown moves / items, too many points] --> K[Save as a new team]
+    L[Export paste] --> M[Full set of each Pokemon to Showdown text + clipboard]
+```
+
+### Threats, coverage and speed tiers
+```mermaid
+flowchart TD
+    A[My 6 with full sets] --> B
+    M[50 most used Pokemon with their most used sets] --> B
+    B[Damage calc duel: every one of mine vs each meta Pokemon] --> C["threat = usage % x max(0, -worst score)"]
+    C --> D[Threat list: sorted, with how many it beats and my best answer]
+    A --> E[Type chart: each attacking type vs my team, abilities included] --> F[Coverage: weak / resist counts and my best hit per type]
+    A & M --> G[Final speed: normal, Choice Scarf, Tailwind, paralysis] --> H{Order}
+    H -- normal --> I[Fastest first]
+    H -- Trick Room --> J[Slowest first]
+```

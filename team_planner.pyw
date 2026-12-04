@@ -625,6 +625,7 @@ class App(tk.Tk):
         self._pending = None
         self.sel = (0, 0)
 
+        self.team_store = TeamStore(os.path.join(DATA_DIR, "teams.json"))
         self._build_toolbar()
         self._build_field_bar()
         self._build_tabs()
@@ -644,7 +645,8 @@ class App(tk.Tk):
         bar.pack(fill="x")
         btn = self.BTN
         self.tab_buttons = {}
-        for key, text in (("team", "Team Preview"), ("damage", "Damage Calc"), ("data", "Data")):
+        for key, text in (("team", "Team Preview"), ("damage", "Damage Calc"), ("builder", "Team Builder"),
+                          ("data", "Data")):
             b = tk.Button(bar, text=text, command=lambda k=key: self.show_tab(k), **btn)
             b.pack(side="left", padx=(0, 4))
             self.tab_buttons[key] = b
@@ -709,6 +711,7 @@ class App(tk.Tk):
         self.pages = {}
         self.pages["team"] = self._build_team_page()
         self.pages["damage"] = self._build_damage_page()
+        self.pages["builder"] = BuilderPage(self, self)
         self.pages["data"] = DataPage(self, self)
         self.show_tab("team")
 
@@ -724,6 +727,9 @@ class App(tk.Tk):
             self.field_bar.pack_forget()
         self.pages[key].pack(fill="both", expand=True)
         self.tab = key
+        if key == "builder":
+            self.update_idletasks()
+            self.pages["builder"].refresh()
 
     def _build_team_page(self):
         page = tk.Frame(self, bg=BG)
@@ -966,16 +972,18 @@ class App(tk.Tk):
         return {"species": species, "nature": c.get("nature") or base["nature"], "sps": sps,
                 "ability": c.get("ability") or base["ability"], "item": item or "",
                 "moves": [m for m in moves if m in self.calc.moves], "source": base["source"],
-                "edited": bool(c), "item_assumed": mine and not typed_item, "base_item": base["item"]}
+                "edited": bool(c), "item_assumed": mine and not typed_item, "base_item": base["item"],
+                "base_species": self.calc.species[species].get("baseSpecies") or species}
 
-    def _build_mon(self, slot, mine):
+    def _build_mon(self, slot, mine, fresh=False):
+        """The Pokemon for a box. fresh=True ignores live HP / status / boosts (team analysis)."""
         if not self.calc or not slot.name():
             return None
         species = self.calc.species_name(slot.name())
         if not species:
             return None
         st = self.effective_set(slot, mine)
-        b = slot.battle
+        b = new_battle_state() if fresh else slot.battle
         poke = dc.Pokemon(self.calc, species, st["nature"], st["sps"], st["ability"], st["item"],
                           boosts=b["boosts"], status=b["status"], hp_percent=b["hp"])
         st["poke"] = poke
@@ -1016,6 +1024,8 @@ class App(tk.Tk):
         self._update_field_note()
         self._update_preview()
         self._update_damage_page()
+        if "builder" in self.pages:
+            self.pages["builder"].schedule()
 
     def _set_line(self, slot, m, mine):
         if slot.item is not None:
@@ -1361,25 +1371,57 @@ class App(tk.Tk):
         self.reset_field()
 
     # -- persistence (remembers your team between runs) -------------------
+    # -- teams --------------------------------------------------------------
+    def team_members(self):
+        """The team on the Team Preview tab, in the saved-team format."""
+        return [{"name": s.name(), "item": s.item_text(), "set": s.custom} for s in self.my_slots]
+
+    def load_members(self, members):
+        members = list(members or [])
+        for i, slot in enumerate(self.my_slots):
+            m = members[i] if i < len(members) else {}
+            slot.custom = m.get("set") if isinstance(m.get("set"), dict) else None
+            slot.reset_battle()
+            slot.entry.set(m.get("name", ""))
+            slot.item.set(m.get("item", ""))
+        self.schedule()
+
     def _load_state(self):
         try:
             with open(STATE_FILE, encoding="utf-8") as f:
                 state = json.load(f)
         except (OSError, ValueError):
-            return
+            state = {}
         if state.get("bring") in BRING_OPTIONS:
             self.bring_var.set(state["bring"])
-        for slot, item in zip(self.my_slots, state.get("my_team", [])):
-            slot.entry.set(item.get("name", ""))
-            slot.item.set(item.get("item", ""))
-            if isinstance(item.get("set"), dict):
-                slot.custom = item["set"]
+        store = self.team_store
+        if store.current and store.get(store.current):
+            self.load_members(store.get(store.current)["members"])
+        elif any(m.get("name") for m in state.get("my_team", [])):
+            # first run after the Team Builder update: keep the team you already had
+            self.load_members(state["my_team"])
+            store.put("My Team", state["my_team"])
+            store.current = "My Team"
+            try:
+                store.save()
+            except OSError:
+                pass
 
     def _on_close(self):
         state = {
             "bring": self.bring_var.get(),
-            "my_team": [{"name": s.name(), "item": s.item_text(), "set": s.custom} for s in self.my_slots],
+            "my_team": self.team_members(),
         }
+        store = self.team_store
+        try:
+            if store.current:
+                store.put(store.current, self.team_members())
+            elif any(m["name"] for m in self.team_members()):
+                store.put("My Team", self.team_members())
+                store.current = "My Team"
+            store.save()
+        except OSError:
+            pass
         try:
             with open(STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump(state, f, indent=2)
@@ -1390,7 +1432,9 @@ class App(tk.Tk):
         self.destroy()
 
 
-from data_tab import DataPage  # noqa: E402  (needs the classes above)
+from builder_tab import BuilderPage  # noqa: E402
+from data_tab import DataPage  # noqa: E402
+from teams import TeamStore  # noqa: E402
 
 if __name__ == "__main__":
     App().mainloop()
